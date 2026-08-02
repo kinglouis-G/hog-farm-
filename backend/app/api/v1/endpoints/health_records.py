@@ -1,4 +1,4 @@
-from datetime import date, datetime, timezone
+from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -7,32 +7,33 @@ from sqlalchemy.orm import Session
 
 from app.api.access import get_hog_in_farm
 from app.api.deps import CurrentUser, MutatorUser
+from app.api.pagination import PageParams, paginate
+from app.core.time import farm_today, utc_now
 from app.db.session import get_db
 from app.models.health_record import HealthRecord
-from app.models.hog import Hog
 from app.schemas.health import HealthRecordCreate, HealthRecordRead, HealthRecordUpdate
+from app.schemas.pagination import Page
 
 router = APIRouter(prefix="/health-records", tags=["health-records"])
 
 
-def _utc_today() -> date:
-    return datetime.now(timezone.utc).date()
+def _assert_record_date_not_future(d: date, timezone: str) -> None:
+    if d > farm_today(timezone):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="record_date cannot be in the future"
+        )
 
 
-def _assert_record_date_not_future(d: date) -> None:
-    if d > _utc_today():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="record_date cannot be in the future")
-
-
-@router.get("", response_model=list[HealthRecordRead])
+@router.get("", response_model=Page[HealthRecordRead])
 def list_health_records(
     db: Annotated[Session, Depends(get_db)],
     user: CurrentUser,
+    page: PageParams,
     hog_id: int | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
-) -> list[HealthRecord]:
-    stmt = select(HealthRecord).join(Hog, HealthRecord.hog_id == Hog.id).where(Hog.farm_id == user.farm_id)
+) -> Page[HealthRecordRead]:
+    stmt = select(HealthRecord).where(HealthRecord.farm_id == user.farm_id)
     if hog_id is not None:
         get_hog_in_farm(db, hog_id, user.farm_id)
         stmt = stmt.where(HealthRecord.hog_id == hog_id)
@@ -41,7 +42,7 @@ def list_health_records(
     if date_to is not None:
         stmt = stmt.where(HealthRecord.record_date <= date_to)
     stmt = stmt.order_by(HealthRecord.record_date.desc(), HealthRecord.id.desc())
-    return list(db.scalars(stmt).all())
+    return paginate(db, stmt, page, HealthRecordRead)
 
 
 @router.post("", response_model=HealthRecordRead, status_code=status.HTTP_201_CREATED)
@@ -51,9 +52,10 @@ def create_health_record(
     body: HealthRecordCreate,
 ) -> HealthRecord:
     get_hog_in_farm(db, body.hog_id, user.farm_id)
-    _assert_record_date_not_future(body.record_date)
+    _assert_record_date_not_future(body.record_date, user.farm.timezone)
     rec = HealthRecord(
         hog_id=body.hog_id,
+        farm_id=user.farm_id,
         weight=body.weight,
         temperature=body.temperature,
         notes=body.notes,
@@ -92,7 +94,7 @@ def update_health_record(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Health record not found")
     get_hog_in_farm(db, rec.hog_id, user.farm_id)
     if body.record_date is not None:
-        _assert_record_date_not_future(body.record_date)
+        _assert_record_date_not_future(body.record_date, user.farm.timezone)
         rec.record_date = body.record_date
     if body.weight is not None:
         rec.weight = body.weight
@@ -101,7 +103,7 @@ def update_health_record(
     if body.notes is not None:
         rec.notes = body.notes
     rec.updated_by_user_id = user.id
-    rec.updated_at = datetime.now(timezone.utc)
+    rec.updated_at = utc_now()
     db.add(rec)
     db.commit()
     db.refresh(rec)

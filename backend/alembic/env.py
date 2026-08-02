@@ -1,8 +1,9 @@
-from pathlib import Path
 import sys
+from pathlib import Path
+
+from sqlalchemy import engine_from_config, pool
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -25,7 +26,14 @@ target_metadata = Base.metadata
 
 
 def get_url() -> str:
-    return settings.database_url
+    """Explicit `sqlalchemy.url` wins; otherwise fall back to app settings.
+
+    Without the override the test fixture could not point Alembic at the
+    hogfarm_test database — env.py unconditionally replaced the URL and migrated
+    the development database instead.
+    """
+    configured = config.get_main_option("sqlalchemy.url", None)
+    return configured or settings.database_url
 
 
 def run_migrations_offline() -> None:
@@ -34,6 +42,8 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        compare_type=True,
+        compare_server_default=True,
     )
 
     with context.begin_transaction():
@@ -46,7 +56,15 @@ def run_migrations_online() -> None:
     connectable = engine_from_config(configuration, prefix="sqlalchemy.", poolclass=pool.NullPool)
 
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata)
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            # Without these, autogenerate silently misses column type and
+            # server_default drift — which is how four conflicting currency
+            # defaults accumulated unnoticed.
+            compare_type=True,
+            compare_server_default=True,
+        )
 
         with context.begin_transaction():
             context.run_migrations()

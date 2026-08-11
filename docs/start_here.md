@@ -40,8 +40,9 @@ then continue with step 3.
 | `make` | drives every workflow in this repo | `make --version` |
 | `tmux` | the standard way `make dev` runs the stack | `tmux -V` (if truly unavailable, `make api` and `make web` in two separate shells is the fallback) |
 | `uv` | manages the backend's Python 3.12 environment | `uv --version` — check at install time whether your platform needs Python 3.12 preinstalled or whether `uv` fetches it for you |
-| Node.js via [nvm](https://github.com/nvm-sh/nvm) | runs the dashboard dev server | `cd web-dashboard && nvm install` (picks up the pinned version from `.nvmrc`, currently `25.7`) |
+| Node.js via [nvm](https://github.com/nvm-sh/nvm) | runs the dashboard and mobile dev servers | `cd web-dashboard && nvm install` (picks up the pinned version from `.nvmrc`, currently `25.7`; `mobile/.nvmrc` pins the same `25.7`) |
 | npm | comes bundled with Node | `npm --version` |
+| `adb` (optional) | sideload/inspect the mobile app on a physical Android phone | comes with [Android Studio](https://developer.android.com/studio) or the standalone [platform-tools](https://developer.android.com/tools/releases/platform-tools) package; `adb devices -l` |
 
 Not needed: a host `psql` client (`make psql` runs it inside the container) or a standalone Python
 install.
@@ -64,10 +65,22 @@ No `openssl`? Any random string of 32+ characters works. `DATABASE_URL` in `.env
 points at the local Docker Postgres service — leave it as-is unless port 5432 is taken on your
 machine.
 
+If you plan to try the mobile app, also copy its env file — note it lives **inside `mobile/`**,
+not the repo root, because that is where Expo reads `.env` from:
+
+```bash
+cp mobile/.env.example mobile/.env
+```
+
+It holds a single variable, `EXPO_PUBLIC_API_URL`. Left blank it's fine for the emulator/dev-client
+workflow (the app falls back to whatever host served the Metro bundle); the release-APK sideload
+workflow bakes in a server address at build time, changeable at runtime from the app itself. See
+step 7 for both workflows.
+
 ## 5. Install, provision the database, migrate
 
 ```bash
-make install                # uv sync --all-groups + npm ci
+make install                # uv sync --all-groups + npm ci (web-dashboard and mobile)
 make db-up && make migrate  # Postgres in Docker, schema via Alembic
 ```
 
@@ -94,8 +107,9 @@ make dev
 ```
 
 Boots the database, waits for it, applies migrations, then opens a tmux session named `hogfarm`:
-- **`stack` window** — API pane (`make api`, autoreload, `:8000`), dashboard pane (`make web`,
-  `:3000`), and a pane following `docker compose logs -f db`.
+- **`stack` window** — API pane (`make api`, autoreload, `:8000`, bound to `0.0.0.0` so a phone on
+  the LAN can reach it), dashboard pane (`make web`, `:3000`), and a pane following
+  `docker compose logs -f db`.
 - **`db` window** — a `psql` shell into the database.
 - **`shell` window** — a spare empty prompt.
 
@@ -129,6 +143,73 @@ manager accounts unless you create a viewer user yourself.
   target itself doesn't expose a `--yes` skip-confirmation flag. Handy for throwing away a farm
   you created while testing without a full `make db-reset`.
 
+### Mobile app (optional)
+
+The mobile app has been verified end-to-end both on an Android emulator and on a physical Android
+phone (a Samsung A54 5G). Two workflows are supported; sideloading a release APK onto a real phone
+is the one to reach for as a reviewer — it needs no Android Studio/emulator setup on your machine,
+just a phone and a USB cable (or Wi-Fi for repeat use).
+
+**Note:** plain **Expo Go** (the Play Store app) crashes on x86_64 Android emulators — a confirmed
+emulator/Expo Go interaction, not an app bug — and was not tried on the physical phone either, so
+it is not a recommended path here. Both workflows below go around it.
+
+**1. Sideload a release APK onto a physical phone (recommended for reviewers)**
+
+```bash
+cd mobile/android && ./gradlew assembleRelease
+```
+
+This produces one universal APK covering all four Android ABIs (arm64-v8a, armeabi-v7a, x86,
+x86_64), already signed with the debug keystore so it installs directly with no separate signing
+step: `mobile/android/app/build/outputs/apk/release/app-release.apk`.
+
+Install it either over USB —
+
+```bash
+adb install -r mobile/android/app/build/outputs/apk/release/app-release.apk
+```
+
+— or by copying the APK to the phone some other way (file share, email, cloud drive) and opening
+it; the phone will need "install from unknown sources" allowed for whatever app opens it.
+
+The phone must be on the same Wi-Fi/LAN as the machine running `make dev`. Cleartext `http://`
+traffic to the backend is allowed even in this release build (`mobile/app.json` sets
+`expo-build-properties` → `android.usesCleartextTraffic: true`). If the backend's LAN IP ever
+doesn't match what was baked into the build, use the in-app "Change server address" screen
+(Settings, or the "Change" link on the sign-in screen) to point it at a new address with no
+rebuild needed.
+
+**2. Emulator + dev client (day-to-day iteration)**
+
+One-time per emulator AVD, with the emulator running:
+
+```bash
+cd mobile && npx expo run:android   # builds and installs a dev client; slow on first run (Gradle/NDK)
+```
+
+After that, day-to-day iteration is:
+
+```bash
+adb reverse tcp:8000 tcp:8000 && adb reverse tcp:8081 tcp:8081   # once per emulator boot
+# with `make dev` already running:
+cd mobile && npx expo start --dev-client
+```
+
+**Linux only — phone invisible to `adb`.** If `adb devices -l` shows nothing after plugging in a
+phone with USB debugging enabled, but `lsusb` sees it, you're missing a udev rule. Add one to
+`/etc/udev/rules.d/` (Samsung's vendor id is `04e8`):
+
+```
+SUBSYSTEM=="usb", ATTR{idVendor}=="04e8", MODE="0666", GROUP="plugdev"
+```
+
+Then `sudo udevadm control --reload-rules && sudo udevadm trigger` and unplug/replug the cable.
+
+A fresh clone that runs `make typecheck` before ever starting Metro/a dev client once can show
+errors from a missing generated `mobile/expo-env.d.ts` file — running `make mobile`, `npx expo
+run:android`, or `npx expo start --dev-client` once generates it and the errors go away.
+
 ## 8. If something goes wrong
 
 - **`tmux: command not found`** — run `make api` and `make web` in two separate terminals instead.
@@ -139,6 +220,12 @@ manager accounts unless you create a viewer user yourself.
 - **`.env` errors from `make dev`/`make migrate`** — `make env-check` requires `JWT_SECRET` to be
   32+ characters and `DATABASE_URL` to start with `postgresql`; the error message names exactly
   which one failed.
+- **Phone can't reach the API** — first check `http://<lan-ip>:8000/health` in the *phone's own
+  browser*; if that fails nothing in the app can work either. Usual causes: a host firewall
+  (`sudo ufw allow 8000` on Linux), the phone and computer being on different networks (mobile
+  data instead of wifi, or a guest wifi network), or router AP-isolation between devices.
+- **`make typecheck` fails in `mobile/` on a fresh clone** — run `make mobile` once to generate
+  `mobile/expo-env.d.ts`, then retry.
 
 ## Where next
 
